@@ -60,10 +60,15 @@ Options for 'xdr':
   --op <create|claim|cancel>    Operation type to generate (default: create)
   --amount <num>                Amount for stream in USDC/XLM (default: 100)
 
+Options for 'peg-quote':
+  --bnb18 <amount>              18-decimal BNB Chain STX integer amount (default: 250123456789123456789)
+  --recipient <G...|C...>       Optional Stellar G... account or C... contract strkey for 32-byte hex payload
+
 Examples:
   $ stellarflow version
   $ stellarflow calculate --total 5000 --duration 604800 --cliff 86400 --elapsed 172800
   $ stellarflow xdr --op create --amount 250
+  $ stellarflow peg-quote --bnb18 250123456789123456789 --recipient GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF
   $ stellarflow toml
   `);
 }
@@ -117,6 +122,102 @@ function calculateVesting(total, duration, cliff, elapsed) {
 
 function generateLaboratoryUrl(xdrString) {
   return `https://laboratory.stellar.org/#xdr-viewer?input=${encodeURIComponent(xdrString)}&type=TransactionEnvelope`;
+}
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const STRKEY_VERSION_ED25519_PUBLIC_KEY = 6 << 3; // 'G' (0x30)
+const STRKEY_VERSION_CONTRACT = 2 << 3;           // 'C' (0x10)
+const BNB18_TO_STELLAR7_SCALE = 100000000000n;    // 10^(18 - 7)
+
+function crc16Xmodem(bytes) {
+  let crc = 0x0000;
+  for (let i = 0; i < bytes.length; i++) {
+    crc ^= bytes[i] << 8;
+    for (let bit = 0; bit < 8; bit++) {
+      if ((crc & 0x8000) !== 0) {
+        crc = ((crc << 1) ^ 0x1021) & 0xffff;
+      } else {
+        crc = (crc << 1) & 0xffff;
+      }
+    }
+  }
+  return crc;
+}
+
+function decodeBase32StrKey(strkey) {
+  if (typeof strkey !== 'string' || strkey.length !== 56) {
+    throw new Error(`Invalid Stellar G... or C... strkey length: ${strkey}`);
+  }
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (let i = 0; i < strkey.length; i++) {
+    const idx = BASE32_ALPHABET.indexOf(strkey[i]);
+    if (idx === -1) {
+      throw new Error(`Invalid base32 character in Stellar strkey: ${strkey}`);
+    }
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((value >>> bits) & 0xff);
+    }
+  }
+  if (out.length !== 35) {
+    throw new Error(`Invalid decoded Stellar strkey byte length: ${out.length}`);
+  }
+  return Uint8Array.from(out);
+}
+
+function encodeStellarRecipientToBytes32(strkey) {
+  if (typeof strkey !== 'string' || (!strkey.startsWith('G') && !strkey.startsWith('C'))) {
+    throw new Error(`Invalid Stellar G... or C... strkey: ${strkey}`);
+  }
+  const decoded = decodeBase32StrKey(strkey);
+  const versionByte = decoded[0];
+  if (
+    versionByte !== STRKEY_VERSION_ED25519_PUBLIC_KEY &&
+    versionByte !== STRKEY_VERSION_CONTRACT
+  ) {
+    throw new Error(`Unsupported Stellar strkey version byte for ${strkey}`);
+  }
+  const payloadWithVersion = decoded.slice(0, 33);
+  const expectedCrc = crc16Xmodem(payloadWithVersion);
+  const actualCrc = decoded[33] | (decoded[34] << 8);
+  if (expectedCrc !== actualCrc) {
+    throw new Error(`Invalid Stellar strkey checksum: ${strkey}`);
+  }
+  const raw32 = decoded.slice(1, 33);
+  let hex = '';
+  for (let i = 0; i < raw32.length; i++) {
+    hex += raw32[i].toString(16).padStart(2, '0');
+  }
+  return `0x${hex}`;
+}
+
+function quotePegConversion(amountBnb18, recipient) {
+  let rawBnb18;
+  try {
+    rawBnb18 = typeof amountBnb18 === 'bigint' ? amountBnb18 : BigInt(String(amountBnb18));
+  } catch {
+    throw new Error(`Invalid 18-decimal BNB amount: ${amountBnb18}`);
+  }
+  if (rawBnb18 <= 0n) {
+    throw new Error('BNB Chain 18-decimal amount must be positive.');
+  }
+  const stroops7 = rawBnb18 / BNB18_TO_STELLAR7_SCALE;
+  const dust18 = rawBnb18 % BNB18_TO_STELLAR7_SCALE;
+  const whole = stroops7 / 10000000n;
+  const frac = String(stroops7 % 10000000n).padStart(7, '0');
+  const recipientBytes32 = recipient ? encodeStellarRecipientToBytes32(recipient) : null;
+  return {
+    amountBnb18: rawBnb18.toString(),
+    amountStellar7Stroops: stroops7.toString(),
+    formattedStellarStx: `${whole.toString()}.${frac}`,
+    dustRemainderBnb18: dust18.toString(),
+    recipient: recipient || null,
+    recipientBytes32,
+  };
 }
 
 function run() {
@@ -254,19 +355,27 @@ function run() {
     }
 
     case 'peg-quote': {
+      const bnb18Input = flags.bnb18 || '250123456789123456789';
+      const recipientInput = typeof flags.recipient === 'string' ? flags.recipient : undefined;
+      let quote;
+      try {
+        quote = quotePegConversion(bnb18Input, recipientInput);
+      } catch (err) {
+        console.error(`Error: ${err.message}`);
+        process.exitCode = 1;
+        break;
+      }
       printBanner();
-      const rawBnb18 = BigInt(flags.bnb18 || '250123456789123456789');
-      const scale = 100000000000n; // 10^(18-7)
-      const stroops7 = rawBnb18 / scale;
-      const dust18 = rawBnb18 % scale;
-      const whole = stroops7 / 10000000n;
-      const frac = String(stroops7 % 10000000n).padStart(7, '0');
       console.log(`  1:1 BNB CHAIN (BEP-20) -> STELLAR SAC (STX) PEG QUOTE\n`);
       console.log(`  Source Chain:        BNB Smart Chain (LayerZero EID 30102)`);
       console.log(`  Destination Chain:   Stellar Testnet (LayerZero EID 40600)`);
-      console.log(`  BNB Input (18 dec):  ${rawBnb18.toString()}`);
-      console.log(`  Stellar STX (7 dec): ${whole}.${frac} STX (${stroops7.toString()} stroops)`);
-      console.log(`  Sub-Stroop Dust:     ${dust18.toString()} (18-dec remainder)`);
+      console.log(`  BNB Input (18 dec):  ${quote.amountBnb18}`);
+      console.log(`  Stellar STX (7 dec): ${quote.formattedStellarStx} STX (${quote.amountStellar7Stroops} stroops)`);
+      console.log(`  Sub-Stroop Dust:     ${quote.dustRemainderBnb18} (18-dec remainder)`);
+      if (quote.recipientBytes32) {
+        console.log(`  Stellar Recipient:   ${quote.recipient}`);
+        console.log(`  Recipient Bytes32:   ${quote.recipientBytes32}`);
+      }
       console.log(`  SAC Security Model:  Custom SAC Admin + Locked Classic Issuer (masterWeight=0)\n`);
       break;
     }
@@ -288,5 +397,7 @@ module.exports = {
   calculateVesting,
   generateLaboratoryUrl,
   parseArgs,
+  encodeStellarRecipientToBytes32,
+  quotePegConversion,
 };
 

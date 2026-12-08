@@ -58,3 +58,48 @@ test('StellarFlow CLI: executes events command and formats contract stream logs'
   });
 });
 
+
+import { execFileSync } from 'node:child_process';
+import { encodeStellarRecipientToBytes32, quotePegConversion } from '../bin/stellarflow.js';
+
+test('StellarFlow CLI: quotePegConversion handles 1-stroop minimum, dust remainder, and G.../C... recipients', () => {
+  const gRecipient = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+  const cRecipient = 'CCJW2RLIN4MQQ4DAJMMR3F5QPDA6QYTKXJMEVI3XOTDBTBCLBB553J74';
+
+  const gQuote = quotePegConversion('250123456789123456789', gRecipient);
+  assert.equal(gQuote.amountStellar7Stroops, '2501234567');
+  assert.equal(gQuote.formattedStellarStx, '250.1234567');
+  assert.equal(gQuote.dustRemainderBnb18, '89123456789');
+  assert.equal(gQuote.recipientBytes32, `0x${'0'.repeat(64)}`);
+
+  const cQuote = quotePegConversion('100000000000', cRecipient);
+  assert.equal(cQuote.amountStellar7Stroops, '1');
+  assert.equal(cQuote.formattedStellarStx, '0.0000001');
+  assert.equal(cQuote.dustRemainderBnb18, '0');
+  assert.match(cQuote.recipientBytes32, /^0x[0-9a-f]{64}$/);
+});
+
+test('StellarFlow CLI: encodeStellarRecipientToBytes32 rejects invalid checksum and muxed M... addresses', () => {
+  assert.throws(
+    () => encodeStellarRecipientToBytes32('GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHE'),
+    /checksum/i,
+  );
+  assert.throws(
+    () => encodeStellarRecipientToBytes32('MAAAAAAAAAAAJURADBGRP5IYKYMVVNPNZBO4O64K34S64234567890123456789012345'),
+    /Invalid Stellar G\.\.\. or C\.\.\. strkey/i,
+  );
+  assert.throws(() => quotePegConversion('0'), /positive/i);
+});
+
+test('StellarFlow CLI: executes peg-quote subcommand with --bnb18 and --recipient', () => {
+  const gRecipient = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+  const stdout = execFileSync(
+    'node',
+    ['bin/stellarflow.js', 'peg-quote', '--bnb18', '250123456789123456789', '--recipient', gRecipient],
+    { encoding: 'utf8' },
+  );
+  assert.match(stdout, /1:1 BNB CHAIN \(BEP-20\) -> STELLAR SAC \(STX\) PEG QUOTE/);
+  assert.match(stdout, /250\.1234567 STX \(2501234567 stroops\)/);
+  assert.match(stdout, /Sub-Stroop Dust:\s+89123456789/);
+  assert.match(stdout, new RegExp(`Recipient Bytes32:\\s+0x${'0'.repeat(64)}`));
+});
