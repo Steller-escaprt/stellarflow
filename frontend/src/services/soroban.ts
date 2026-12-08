@@ -267,3 +267,70 @@ export async function getClaimableBatch(
 
   return response.json() as Promise<ClaimableBatchResponse>;
 }
+
+export const MAX_CLAIMABLE_BATCH_SIZE = 20;
+
+export interface ClaimableBatchSummary {
+  amounts: Record<string, number>;
+  totalClaimable: number;
+  claimableStreamCount: number;
+  queriedStreamCount: number;
+  chunkCount: number;
+  at: number;
+}
+
+/**
+ * Queries claimable balances for an arbitrary list of stream IDs by chunking into
+ * batches of at most 20 IDs (Soroban contract limit) and aggregating totals.
+ */
+export async function simulateClaimableBatchSummary(
+  streamIds: string[],
+  fetcher: (ids: string[]) => Promise<ClaimableBatchResponse> = getClaimableBatch,
+): Promise<ClaimableBatchSummary> {
+  const uniqueIds = Array.from(
+    new Set(streamIds.map((id) => id.trim()).filter((id) => id.length > 0)),
+  );
+
+  if (uniqueIds.length === 0) {
+    return {
+      amounts: {},
+      totalClaimable: 0,
+      claimableStreamCount: 0,
+      queriedStreamCount: 0,
+      chunkCount: 0,
+      at: Math.floor(Date.now() / 1000),
+    };
+  }
+
+  const mergedAmounts: Record<string, number> = {};
+  let latestAt = 0;
+  let chunkCount = 0;
+
+  for (let i = 0; i < uniqueIds.length; i += MAX_CLAIMABLE_BATCH_SIZE) {
+    const chunk = uniqueIds.slice(i, i + MAX_CLAIMABLE_BATCH_SIZE);
+    const res = await fetcher(chunk);
+    chunkCount += 1;
+    if (res.at > latestAt) latestAt = res.at;
+    for (const [id, amt] of Object.entries(res.amounts)) {
+      mergedAmounts[id] = Number.isFinite(amt) && amt > 0 ? amt : 0;
+    }
+  }
+
+  let totalClaimable = 0;
+  let claimableStreamCount = 0;
+  for (const amt of Object.values(mergedAmounts)) {
+    if (amt > 0) {
+      totalClaimable += amt;
+      claimableStreamCount += 1;
+    }
+  }
+
+  return {
+    amounts: mergedAmounts,
+    totalClaimable: Number(totalClaimable.toFixed(7)),
+    claimableStreamCount,
+    queriedStreamCount: uniqueIds.length,
+    chunkCount,
+    at: latestAt || Math.floor(Date.now() / 1000),
+  };
+}
