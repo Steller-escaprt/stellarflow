@@ -35,6 +35,8 @@ pub const STELLAR_MAINNET_EID: u32 = 30600;
 pub const STELLAR_TESTNET_EID: u32 = 40600;
 /// 10^(18 - 7) = 10^11 scaling factor between 18-decimal BNB BEP-20 and 7-decimal Stellar SAC.
 pub const BNB18_TO_STELLAR7_DIVISOR: i128 = 100_000_000_000;
+/// 24-hour ledger epoch duration at ~5s per Stellar ledger (86,400 / 5 = 17,280 ledgers).
+pub const FLOW_EPOCH_LEDGERS: u32 = 17_280;
 
 const PEG_INSTANCE_LIFETIME_THRESHOLD: u32 = 17_280;
 const PEG_INSTANCE_BUMP_AMOUNT: u32 = 518_400;
@@ -67,6 +69,9 @@ pub enum PegDataKey {
     TotalMinted7,
     TotalBurned7,
     ProcessedMessage(BytesN<32>),
+    FlowLimit,
+    FlowOutEpoch(u32),
+    FlowInEpoch(u32),
 }
 
 #[contracttype]
@@ -208,6 +213,58 @@ impl PegBridgeContract {
         bump_peg_instance(&env);
     }
 
+    /// Configures the per-24h-epoch cross-chain flow limit (in 7-decimal Stellar stroops).
+    /// When set, both inbound mints (`flow_in_amount`) and outbound burns (`flow_out_amount`)
+    /// fail closed if the cumulative transfer volume in the current 17,280-ledger epoch would
+    /// exceed `limit_7`. Pass `None` to disable the rate limit.
+    pub fn set_flow_limit(env: Env, admin: Address, limit_7: Option<i128>) {
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&PegDataKey::Admin)
+            .unwrap_or_else(|| panic!("peg bridge not initialized"));
+        if stored_admin != admin {
+            panic!("unauthorized");
+        }
+        admin.require_auth();
+
+        match limit_7 {
+            Some(cap) => {
+                if cap < 0 {
+                    panic!("flow limit must be non-negative");
+                }
+                env.storage().instance().set(&PegDataKey::FlowLimit, &cap);
+            }
+            None => {
+                env.storage().instance().remove(&PegDataKey::FlowLimit);
+            }
+        }
+        bump_peg_instance(&env);
+    }
+
+    /// Returns the configured per-24h-epoch flow limit (7-decimal stroops), if any.
+    pub fn get_flow_limit(env: Env) -> Option<i128> {
+        env.storage().instance().get(&PegDataKey::FlowLimit)
+    }
+
+    /// Returns total outbound burned volume (7-decimal stroops) in the current 24h ledger epoch.
+    pub fn flow_out_amount(env: Env) -> i128 {
+        let epoch = env.ledger().sequence() / FLOW_EPOCH_LEDGERS;
+        env.storage()
+            .persistent()
+            .get(&PegDataKey::FlowOutEpoch(epoch))
+            .unwrap_or(0)
+    }
+
+    /// Returns total inbound minted volume (7-decimal stroops) in the current 24h ledger epoch.
+    pub fn flow_in_amount(env: Env) -> i128 {
+        let epoch = env.ledger().sequence() / FLOW_EPOCH_LEDGERS;
+        env.storage()
+            .persistent()
+            .get(&PegDataKey::FlowInEpoch(epoch))
+            .unwrap_or(0)
+    }
+
     /// Pure quote helper: converts an 18-decimal BNB Chain BEP-20 amount into a 7-decimal
     /// Stellar SAC amount (`stroops`), returning both the converted 7-decimal amount and any
     /// sub-stroop dust remainder (`amount_bnb_18 % 10^11`).
@@ -275,6 +332,21 @@ impl PegBridgeContract {
         if receipt.amount_stellar_7 <= 0 {
             panic!("bridged amount below 1 Stellar stroop (10^-7)");
         }
+
+        // Enforce per-24h-epoch inbound flow rate limit (fail closed)
+        let epoch = env.ledger().sequence() / FLOW_EPOCH_LEDGERS;
+        let in_key = PegDataKey::FlowInEpoch(epoch);
+        let prev_in: i128 = env.storage().persistent().get(&in_key).unwrap_or(0);
+        let new_in = prev_in
+            .checked_add(receipt.amount_stellar_7)
+            .expect("flow_in overflow");
+        if let Some(cap) = env.storage().instance().get::<_, i128>(&PegDataKey::FlowLimit) {
+            if new_in > cap {
+                panic!("epoch flow_in limit exceeded");
+            }
+        }
+        env.storage().persistent().set(&in_key, &new_in);
+        bump_peg_persistent(&env, &in_key);
 
         // Persist anti-replay nullifier and extend TTL
         env.storage().persistent().set(&msg_key, &true);
@@ -412,6 +484,21 @@ impl PegBridgeContract {
             .instance()
             .get(&PegDataKey::PeggedSacToken)
             .unwrap_or_else(|| panic!("peg bridge not initialized"));
+
+        // Enforce per-24h-epoch outbound flow rate limit (fail closed)
+        let epoch = env.ledger().sequence() / FLOW_EPOCH_LEDGERS;
+        let out_key = PegDataKey::FlowOutEpoch(epoch);
+        let prev_out: i128 = env.storage().persistent().get(&out_key).unwrap_or(0);
+        let new_out = prev_out
+            .checked_add(amount_stellar_7)
+            .expect("flow_out overflow");
+        if let Some(cap) = env.storage().instance().get::<_, i128>(&PegDataKey::FlowLimit) {
+            if new_out > cap {
+                panic!("epoch flow_out limit exceeded");
+            }
+        }
+        env.storage().persistent().set(&out_key, &new_out);
+        bump_peg_persistent(&env, &out_key);
 
         TokenClient::new(&env, &sac_token).burn(&stellar_sender, &amount_stellar_7);
 
