@@ -131,7 +131,7 @@ export async function sponsorFeeBumpTransaction(
   return {
     status: input.dryRun || !sponsorSecret ? "simulated" : "submitted",
     provider: "local-fee-bump",
-    txHash: feeBumpTx.hash().toString("hex"),
+    txHash: Buffer.from(feeBumpTx.hash()).toString("hex"),
     feeBumpXdr: feeBumpTx.toXDR(),
     sponsorAccount: sponsorKeypair.publicKey(),
     maxFeeStroops: input.maxFeeStroops,
