@@ -46,3 +46,51 @@ export function simulateFeeBumpEnvelope(
 }
 
 
+
+export interface SponsoredFeeBumpRequest {
+  innerTxXdr: string;
+  recipientAddress: string;
+  maxFeeStroops?: number;
+  networkPassphrase?: string;
+  dryRun?: boolean;
+}
+
+export interface SponsoredFeeBumpResponse {
+  status: 'submitted' | 'simulated';
+  provider: 'openzeppelin-relayer' | 'local-fee-bump';
+  txHash: string;
+  feeBumpXdr: string;
+  sponsorAccount: string;
+  maxFeeStroops: number;
+}
+
+/**
+ * Submits a recipient-signed inner claim transaction XDR to the backend OpenZeppelin Relayer
+ * fee-bump endpoint (`POST /api/relayer/fee-bump`) for gasless zero-XLM execution.
+ */
+export async function submitSponsoredFeeBump(
+  request: SponsoredFeeBumpRequest,
+  options: { apiBase?: string; fetchImpl?: typeof fetch } = {},
+): Promise<SponsoredFeeBumpResponse> {
+  const apiBase = (options.apiBase ?? '/api').replace(/\/+$/, '');
+  const fetchImpl = options.fetchImpl ?? fetch;
+
+  const response = await fetchImpl(`${apiBase}/relayer/fee-bump`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+
+  if (!response.ok) {
+    let msg = `Sponsored fee-bump submission failed (${response.status})`;
+    try {
+      const body = (await response.json()) as { error?: string; message?: string };
+      if (body.error || body.message) msg = body.error ?? body.message!;
+    } catch {
+      // ignore parse errors
+    }
+    throw new Error(msg);
+  }
+
+  return (await response.json()) as SponsoredFeeBumpResponse;
+}
