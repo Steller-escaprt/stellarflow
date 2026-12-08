@@ -948,6 +948,7 @@ impl StellarStreamContract {
         env.storage()
             .persistent()
             .set(&DataKey::Stream(stream_id), &stream);
+        bump_instance(&env);
         bump_persistent(&env, &DataKey::Stream(stream_id));
 
         let new_claimed_total = stream.claimed_amount;
@@ -1394,6 +1395,7 @@ fn create_stream_with_config(
     env.storage()
         .persistent()
         .set(&DataKey::NextStreamId, &next_id);
+    bump_instance(env);
     bump_persistent(env, &DataKey::NextStreamId);
     env.storage()
         .persistent()

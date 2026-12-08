@@ -148,3 +148,91 @@ fn test_atomic_mint_and_stream_from_bnb() {
         500_0000000
     );
 }
+
+#[test]
+fn test_proactive_ttl_extension_in_peg_bridge_storage() {
+    use crate::peg_bridge::PegDataKey;
+    use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| {
+        li.sequence_number = 100;
+        li.timestamp = 1_000;
+        li.min_persistent_entry_ttl = 100;
+        li.max_entry_ttl = 2_000_000;
+    });
+
+    let stream_contract = env.register_contract(None, StellarStreamContract);
+    let peg_bridge = env.register_contract(None, PegBridgeContract);
+    let peg_client = PegBridgeContractClient::new(&env, &peg_bridge);
+
+    let classic_issuer = Address::generate(&env);
+    let stx_sac = env
+        .register_stellar_asset_contract_v2(classic_issuer)
+        .address();
+    token::StellarAssetClient::new(&env, &stx_sac).set_admin(&peg_bridge);
+
+    let admin = Address::generate(&env);
+    let relayer = Address::generate(&env);
+    peg_client.initialize_peg_bridge(&admin, &relayer, &stx_sac, &stream_contract);
+    peg_client.confirm_issuer_locked(&admin);
+
+    let inst_ttl_init = env.as_contract(&peg_bridge, || env.storage().instance().get_ttl());
+    assert!(
+        inst_ttl_init >= 518_400,
+        "peg bridge instance TTL after init should be >= 518_400, got {inst_ttl_init}"
+    );
+
+    // Keep SAC contract alive across the ledger sequence advance
+    env.as_contract(&stx_sac, || {
+        env.storage().instance().extend_ttl(1_000_000, 1_500_000);
+    });
+
+    // Advance ledger sequence so remaining instance TTL drops below 17_280 threshold
+    env.ledger().with_mut(|li| {
+        li.sequence_number += 505_000;
+    });
+    let inst_ttl_low = env.as_contract(&peg_bridge, || env.storage().instance().get_ttl());
+    assert!(inst_ttl_low < 17_280);
+
+    // Minting extends both instance TTL and persistent ProcessedMessage nullifier TTL to >= 518_400
+    let recipient = Address::generate(&env);
+    let msg_id = BytesN::from_array(&env, &[55u8; 32]);
+    let bnb_sender = String::from_str(&env, "0x71C7656EC7ab88b098defB751B7401B5f6d8976F");
+    let amount_bnb_18: i128 = 100_0000000 * BNB18_TO_STELLAR7_DIVISOR;
+
+    peg_client.mint_pegged_from_bnb(&relayer, &msg_id, &bnb_sender, &recipient, &amount_bnb_18);
+
+    let (inst_ttl_after_mint, msg_ttl_after_mint) = env.as_contract(&peg_bridge, || {
+        (
+            env.storage().instance().get_ttl(),
+            env.storage()
+                .persistent()
+                .get_ttl(&PegDataKey::ProcessedMessage(msg_id.clone())),
+        )
+    });
+    assert!(
+        inst_ttl_after_mint >= 518_400,
+        "peg bridge instance TTL after mint should be >= 518_400, got {inst_ttl_after_mint}"
+    );
+    assert!(
+        msg_ttl_after_mint >= 518_400,
+        "peg bridge ProcessedMessage persistent TTL should be >= 518_400, got {msg_ttl_after_mint}"
+    );
+
+    // Advance ledger again below threshold and confirm burn_for_bnb_redemption bumps instance TTL
+    env.ledger().with_mut(|li| {
+        li.sequence_number += 505_000;
+    });
+    let inst_ttl_before_burn = env.as_contract(&peg_bridge, || env.storage().instance().get_ttl());
+    assert!(inst_ttl_before_burn < 17_280);
+
+    peg_client.burn_for_bnb_redemption(&recipient, &bnb_sender, &25_0000000_i128);
+
+    let inst_ttl_after_burn = env.as_contract(&peg_bridge, || env.storage().instance().get_ttl());
+    assert!(
+        inst_ttl_after_burn >= 518_400,
+        "peg bridge instance TTL after burn should be >= 518_400, got {inst_ttl_after_burn}"
+    );
+}
