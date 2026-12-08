@@ -9,6 +9,8 @@ import {
   DEFAULT_STX_ISSUER,
   BNB_CHAIN_EID,
   STELLAR_TESTNET_EID,
+  STELLAR_MAINNET_EID,
+  BNB18_TO_STELLAR7_SCALE,
 } from './stxPegBridge';
 
 describe('1:1 BNB Chain (BEP-20) <-> Stellar SAC (STX) Peg Bridge Service', () => {
@@ -24,6 +26,28 @@ describe('1:1 BNB Chain (BEP-20) <-> Stellar SAC (STX) Peg Bridge Service', () =
     expect(cBytes32).toMatch(/^0x[0-9a-f]{64}$/);
     // All-zero Ed25519 public key decodes to 64 zero hex characters
     expect(gBytes32).toBe(`0x${'0'.repeat(64)}`);
+  });
+
+  it('rejects invalid checksums, muxed M... addresses, and malformed strkeys in stellarRecipientToBytes32', () => {
+    // Flip last checksum character of valid G... and C... addresses
+    const badChecksumG = `${sampleGAddress.slice(0, -1)}E`;
+    const badChecksumC = `${sampleContractId.slice(0, -1)}5`;
+    // Valid Stellar muxed account (M...) address
+    const muxedAddress =
+      'MAAAAAAAAAAAJURADBGRP5IYKYMVVNPNZBO4O64K34S64234567890123456789012345';
+
+    expect(() => stellarRecipientToBytes32(badChecksumG)).toThrow(
+      /Invalid Stellar G\.\.\. or C\.\.\. strkey/,
+    );
+    expect(() => stellarRecipientToBytes32(badChecksumC)).toThrow(
+      /Invalid Stellar G\.\.\. or C\.\.\. strkey/,
+    );
+    expect(() => stellarRecipientToBytes32(muxedAddress)).toThrow(
+      /Invalid Stellar G\.\.\. or C\.\.\. strkey/,
+    );
+    expect(() => stellarRecipientToBytes32('')).toThrow(
+      /Invalid Stellar G\.\.\. or C\.\.\. strkey/,
+    );
   });
 
   it('left-pads 20-byte BNB Chain EVM addresses to 32-byte hex payloads', () => {
@@ -42,6 +66,52 @@ describe('1:1 BNB Chain (BEP-20) <-> Stellar SAC (STX) Peg Bridge Service', () =
     expect(quote.dustRemainderBnb18).toBe('89123456789');
     expect(quote.sourceChainEid).toBe(BNB_CHAIN_EID);
     expect(quote.destinationChainEid).toBe(STELLAR_TESTNET_EID);
+  });
+
+  it('handles 1-stroop minimum (100_000_000_000n) and sub-stroop dust truncation boundaries', () => {
+    // Exact 1 stroop = 10^11 wei-units
+    const oneStroop = convertBnb18ToStellar7(100_000_000_000n);
+    expect(oneStroop.amountBnb18).toBe('100000000000');
+    expect(oneStroop.amountStellar7Stroops).toBe('1');
+    expect(oneStroop.formattedStellarStx).toBe('0.0000001');
+    expect(oneStroop.dustRemainderBnb18).toBe('0');
+
+    // Maximum sub-stroop dust (10^11 - 1) truncates to 0 stroops with full dust preserved
+    const maxSubStroopDust = convertBnb18ToStellar7(BNB18_TO_STELLAR7_SCALE - 1n);
+    expect(maxSubStroopDust.amountStellar7Stroops).toBe('0');
+    expect(maxSubStroopDust.formattedStellarStx).toBe('0.0000000');
+    expect(maxSubStroopDust.dustRemainderBnb18).toBe('99999999999');
+
+    // Minimum positive 1 wei-unit truncates to 0 stroops with 1 dust remainder
+    const oneWei = convertBnb18ToStellar7(1n);
+    expect(oneWei.amountStellar7Stroops).toBe('0');
+    expect(oneWei.formattedStellarStx).toBe('0.0000000');
+    expect(oneWei.dustRemainderBnb18).toBe('1');
+
+    // 1 stroop + 1 wei preserves 1 stroop and 1 dust
+    const oneStroopPlusOneWei = convertBnb18ToStellar7(100_000_000_001n);
+    expect(oneStroopPlusOneWei.amountStellar7Stroops).toBe('1');
+    expect(oneStroopPlusOneWei.formattedStellarStx).toBe('0.0000001');
+    expect(oneStroopPlusOneWei.dustRemainderBnb18).toBe('1');
+  });
+
+  it('handles i128::MAX boundary values and rejects zero or negative amounts', () => {
+    const i128Max = (1n << 127n) - 1n; // 170141183460469231731687303715884105727n
+    const maxQuote = convertBnb18ToStellar7(i128Max, STELLAR_MAINNET_EID);
+    const expectedStroops = i128Max / BNB18_TO_STELLAR7_SCALE;
+    const expectedDust = i128Max % BNB18_TO_STELLAR7_SCALE;
+
+    expect(maxQuote.amountBnb18).toBe(i128Max.toString());
+    expect(maxQuote.amountStellar7Stroops).toBe(expectedStroops.toString());
+    expect(maxQuote.dustRemainderBnb18).toBe(expectedDust.toString());
+    expect(
+      BigInt(maxQuote.amountStellar7Stroops) * BNB18_TO_STELLAR7_SCALE +
+        BigInt(maxQuote.dustRemainderBnb18),
+    ).toBe(i128Max);
+    expect(maxQuote.destinationChainEid).toBe(STELLAR_MAINNET_EID);
+
+    expect(() => convertBnb18ToStellar7(0n)).toThrow(/must be positive/i);
+    expect(() => convertBnb18ToStellar7(-1n)).toThrow(/must be positive/i);
   });
 
   it('derives a valid deterministic C... SAC contract address for classic STX asset', () => {
