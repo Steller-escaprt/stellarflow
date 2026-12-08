@@ -157,3 +157,75 @@ export function buildStxTrustlineTxXdr(
 
   return tx.toXDR();
 }
+
+export const DEFAULT_HORIZON_URL = 'https://horizon-testnet.stellar.org';
+
+export interface StxTrustlineCheckResult {
+  recipientPublicKey: string;
+  issuerPublicKey: string;
+  accountExists: boolean;
+  hasTrustline: boolean;
+  trustlineXdr: string | null;
+}
+
+/**
+ * Pre-flight Horizon trustline check for a classic `G...` recipient before opening an `STX` stream.
+ * Queries `/accounts/{recipientPublicKey}` and checks for an active `STX:<issuer>` balance entry.
+ * When the trustline is absent, builds a ready-to-sign `ChangeTrust` XDR via `buildStxTrustlineTxXdr`.
+ */
+export async function checkStxTrustline(
+  recipientPublicKey: string,
+  issuerPublicKey: string = DEFAULT_STX_ISSUER,
+  horizonUrl: string = DEFAULT_HORIZON_URL,
+  fetchImpl: typeof fetch = fetch,
+  networkPassphrase: string = TESTNET_PASSPHRASE,
+): Promise<StxTrustlineCheckResult> {
+  const trimmedRecipient = recipientPublicKey.trim();
+  if (!StrKey.isValidEd25519PublicKey(trimmedRecipient)) {
+    throw new Error('Recipient must be a valid G... Stellar account public key.');
+  }
+  if (!StrKey.isValidEd25519PublicKey(issuerPublicKey)) {
+    throw new Error('Issuer must be a valid G... Stellar account public key.');
+  }
+
+  const base = horizonUrl.replace(/\/+$/, '');
+  const response = await fetchImpl(`${base}/accounts/${trimmedRecipient}`, {
+    headers: { Accept: 'application/json' },
+  });
+
+  if (response.status === 404) {
+    return {
+      recipientPublicKey: trimmedRecipient,
+      issuerPublicKey,
+      accountExists: false,
+      hasTrustline: false,
+      trustlineXdr: buildStxTrustlineTxXdr(trimmedRecipient, issuerPublicKey, '1000000000', networkPassphrase),
+    };
+  }
+
+  if (!response.ok) {
+    throw new Error(`Horizon trustline lookup failed (${response.status})`);
+  }
+
+  const account = (await response.json()) as {
+    balances?: Array<{ asset_type?: string; asset_code?: string; asset_issuer?: string }>;
+  };
+
+  const hasTrustline = Boolean(
+    account.balances?.some(
+      (b) =>
+        b.asset_code === STX_ASSET_CODE &&
+        b.asset_issuer === issuerPublicKey,
+    ),
+  );
+
+  return {
+    recipientPublicKey: trimmedRecipient,
+    issuerPublicKey,
+    accountExists: true,
+    hasTrustline,
+    trustlineXdr: hasTrustline
+      ? null
+      : buildStxTrustlineTxXdr(trimmedRecipient, issuerPublicKey, '1000000000', networkPassphrase),
+  };
+}
