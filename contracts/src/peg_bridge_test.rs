@@ -148,3 +148,144 @@ fn test_atomic_mint_and_stream_from_bnb() {
         500_0000000
     );
 }
+
+#[test]
+fn test_peg_bridge_epoch_flow_limit_and_rollover() {
+    use crate::peg_bridge::FLOW_EPOCH_LEDGERS;
+
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|l| l.sequence_number = 100);
+
+    let stream_contract = env.register_contract(None, StellarStreamContract);
+    let peg_bridge = env.register_contract(None, PegBridgeContract);
+    let peg_client = PegBridgeContractClient::new(&env, &peg_bridge);
+
+    let classic_issuer = Address::generate(&env);
+    let stx_sac = env
+        .register_stellar_asset_contract_v2(classic_issuer)
+        .address();
+    token::StellarAssetClient::new(&env, &stx_sac).set_admin(&peg_bridge);
+
+    let admin = Address::generate(&env);
+    let relayer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    peg_client.initialize_peg_bridge(&admin, &relayer, &stx_sac, &stream_contract);
+    peg_client.confirm_issuer_locked(&admin);
+
+    // Configure 100 STX (100_0000000 stroops) per 24h epoch cap
+    let cap_7: i128 = 100_0000000;
+    peg_client.set_flow_limit(&admin, &Some(cap_7));
+    assert_eq!(peg_client.get_flow_limit(), Some(cap_7));
+    assert_eq!(peg_client.flow_in_amount(), 0);
+    assert_eq!(peg_client.flow_out_amount(), 0);
+
+    let bnb_sender = String::from_str(&env, "0x71C7656EC7ab88b098defB751B7401B5f6d8976F");
+    let m1 = BytesN::from_array(&env, &[21u8; 32]);
+    peg_client.mint_pegged_from_bnb(&relayer, &m1, &bnb_sender, &recipient, &(60_0000000 * BNB18_TO_STELLAR7_DIVISOR));
+    assert_eq!(peg_client.flow_in_amount(), 60_0000000);
+
+    let m2 = BytesN::from_array(&env, &[22u8; 32]);
+    peg_client.mint_pegged_from_bnb(&relayer, &m2, &bnb_sender, &recipient, &(40_0000000 * BNB18_TO_STELLAR7_DIVISOR));
+    assert_eq!(peg_client.flow_in_amount(), 100_0000000);
+
+    // Outbound burn up to cap succeeds in the same epoch
+    peg_client.burn_for_bnb_redemption(&recipient, &bnb_sender, &70_0000000);
+    assert_eq!(peg_client.flow_out_amount(), 70_0000000);
+    peg_client.burn_for_bnb_redemption(&recipient, &bnb_sender, &30_0000000);
+    assert_eq!(peg_client.flow_out_amount(), 100_0000000);
+
+    // Advance into the next 24h ledger epoch -> counters reset cleanly
+    env.ledger().with_mut(|l| l.sequence_number += FLOW_EPOCH_LEDGERS);
+    assert_eq!(peg_client.flow_in_amount(), 0);
+    assert_eq!(peg_client.flow_out_amount(), 0);
+
+    let m3 = BytesN::from_array(&env, &[23u8; 32]);
+    peg_client.mint_pegged_from_bnb(&relayer, &m3, &bnb_sender, &recipient, &(50_0000000 * BNB18_TO_STELLAR7_DIVISOR));
+    assert_eq!(peg_client.flow_in_amount(), 50_0000000);
+    peg_client.burn_for_bnb_redemption(&recipient, &bnb_sender, &25_0000000);
+    assert_eq!(peg_client.flow_out_amount(), 25_0000000);
+}
+
+#[test]
+#[should_panic(expected = "epoch flow_out limit exceeded")]
+fn test_peg_bridge_burn_exceeding_epoch_flow_limit_fails_closed() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let stream_contract = env.register_contract(None, StellarStreamContract);
+    let peg_bridge = env.register_contract(None, PegBridgeContract);
+    let peg_client = PegBridgeContractClient::new(&env, &peg_bridge);
+
+    let classic_issuer = Address::generate(&env);
+    let stx_sac = env
+        .register_stellar_asset_contract_v2(classic_issuer)
+        .address();
+    token::StellarAssetClient::new(&env, &stx_sac).set_admin(&peg_bridge);
+
+    let admin = Address::generate(&env);
+    let relayer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    peg_client.initialize_peg_bridge(&admin, &relayer, &stx_sac, &stream_contract);
+    peg_client.confirm_issuer_locked(&admin);
+
+    let bnb_sender = String::from_str(&env, "0x71C7656EC7ab88b098defB751B7401B5f6d8976F");
+    let m1 = BytesN::from_array(&env, &[24u8; 32]);
+    // Mint 200 STX while uncapped, then set 50 STX epoch cap
+    peg_client.mint_pegged_from_bnb(&relayer, &m1, &bnb_sender, &recipient, &(200_0000000 * BNB18_TO_STELLAR7_DIVISOR));
+    peg_client.set_flow_limit(&admin, &Some(50_0000000));
+
+    peg_client.burn_for_bnb_redemption(&recipient, &bnb_sender, &30_0000000);
+    // 30 + 21 = 51 > 50 -> must fail closed
+    peg_client.burn_for_bnb_redemption(&recipient, &bnb_sender, &21_0000000);
+}
+
+#[test]
+#[should_panic(expected = "epoch flow_in limit exceeded")]
+fn test_peg_bridge_mint_exceeding_epoch_flow_limit_fails_closed() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let stream_contract = env.register_contract(None, StellarStreamContract);
+    let peg_bridge = env.register_contract(None, PegBridgeContract);
+    let peg_client = PegBridgeContractClient::new(&env, &peg_bridge);
+
+    let classic_issuer = Address::generate(&env);
+    let stx_sac = env
+        .register_stellar_asset_contract_v2(classic_issuer)
+        .address();
+    token::StellarAssetClient::new(&env, &stx_sac).set_admin(&peg_bridge);
+
+    let admin = Address::generate(&env);
+    let relayer = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    peg_client.initialize_peg_bridge(&admin, &relayer, &stx_sac, &stream_contract);
+    peg_client.confirm_issuer_locked(&admin);
+
+    peg_client.set_flow_limit(&admin, &Some(50_0000000));
+    let bnb_sender = String::from_str(&env, "0x71C7656EC7ab88b098defB751B7401B5f6d8976F");
+    let m1 = BytesN::from_array(&env, &[25u8; 32]);
+    peg_client.mint_pegged_from_bnb(&relayer, &m1, &bnb_sender, &recipient, &(50_0000001 * BNB18_TO_STELLAR7_DIVISOR));
+}
+
+#[test]
+#[should_panic(expected = "unauthorized")]
+fn test_peg_bridge_set_flow_limit_rejects_non_admin() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let stream_contract = env.register_contract(None, StellarStreamContract);
+    let peg_bridge = env.register_contract(None, PegBridgeContract);
+    let peg_client = PegBridgeContractClient::new(&env, &peg_bridge);
+
+    let classic_issuer = Address::generate(&env);
+    let stx_sac = env
+        .register_stellar_asset_contract_v2(classic_issuer)
+        .address();
+    let admin = Address::generate(&env);
+    let relayer = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    peg_client.initialize_peg_bridge(&admin, &relayer, &stx_sac, &stream_contract);
+
+    peg_client.set_flow_limit(&attacker, &Some(10_0000000));
+}
