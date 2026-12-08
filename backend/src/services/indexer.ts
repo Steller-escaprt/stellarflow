@@ -776,15 +776,78 @@ async function indexEventsWithCursorPagination(db: any, currentLedger: number, c
 
 type ProcessResult = "inserted" | "deduped" | "skipped";
 
-function processEvent(db: any, event: rpc.Api.EventResponse): ProcessResult {
+function toHexString(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (raw instanceof Uint8Array || Buffer.isBuffer(raw)) {
+    return Buffer.from(raw).toString("hex");
+  }
+  return String(raw ?? "");
+}
+
+export function processEvent(db: any, event: rpc.Api.EventResponse): ProcessResult {
   const topic = event.topic.map((t: any) => scValToNative(t));
   const value = scValToNative(event.value);
 
   if (topic.length < 2) return "skipped";
+
+  const timestamp = Math.floor(new Date(event.ledgerClosedAt).getTime() / 1000);
+
+  if (topic[0] === "Peg") {
+    const pegEventName = topic[1];
+    switch (pegEventName) {
+      case "Minted": {
+        const messageId = toHexString(value.message_id);
+        const pegStreamId = `peg:mint:${messageId || event.id || event.ledger}`;
+        return recordEventWithDb(
+          db,
+          pegStreamId,
+          "peg_minted",
+          timestamp,
+          value.stellar_recipient,
+          value.amount_stellar_7 != null ? Number(value.amount_stellar_7) : undefined,
+          {
+            messageId,
+            sourceEid: value.source_eid != null ? Number(value.source_eid) : undefined,
+            bnbSender: value.bnb_sender,
+            stellarRecipient: value.stellar_recipient,
+            amountStellar7: value.amount_stellar_7 != null ? value.amount_stellar_7.toString() : undefined,
+            totalSupplyPegged7:
+              value.total_supply_pegged_7 != null ? value.total_supply_pegged_7.toString() : undefined,
+          },
+          event.ledger,
+        );
+      }
+
+      case "Burned": {
+        const bnbRecipientHex = String(value.bnb_recipient_hex ?? "");
+        const pegStreamId = `peg:burn:${event.id || `${event.ledger}:${bnbRecipientHex}`}`;
+        return recordEventWithDb(
+          db,
+          pegStreamId,
+          "peg_burned",
+          timestamp,
+          value.stellar_sender,
+          value.amount_stellar_7 != null ? Number(value.amount_stellar_7) : undefined,
+          {
+            stellarSender: value.stellar_sender,
+            bnbRecipientHex,
+            amountStellar7: value.amount_stellar_7 != null ? value.amount_stellar_7.toString() : undefined,
+            amountBnb18: value.amount_bnb_18 != null ? value.amount_bnb_18.toString() : undefined,
+            destinationEid: value.destination_eid != null ? Number(value.destination_eid) : undefined,
+          },
+          event.ledger,
+        );
+      }
+
+      default:
+        logger.warn({ eventName: pegEventName }, "unknown peg contract event type — skipped");
+        return "skipped";
+    }
+  }
+
   if (topic[0] !== "Stream") return "skipped";
 
   const eventName = topic[1];
-  const timestamp = Math.floor(new Date(event.ledgerClosedAt).getTime() / 1000);
   const streamId = value.stream_id.toString();
 
   switch (eventName) {
