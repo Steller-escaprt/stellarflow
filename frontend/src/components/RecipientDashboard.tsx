@@ -5,7 +5,11 @@ import { CopyableAddress } from "./CopyableAddress";
 import { useClaimStream, ClaimState } from "../hooks/useClaimStream";
 import { useClaimBatch, type BatchClaimInput } from "../hooks/useClaimBatch";
 import { ClaimBatchModal } from "./ClaimBatchModal";
-import { ClaimResult } from "../services/soroban";
+import {
+  ClaimResult,
+  simulateClaimableBatchSummary,
+  type ClaimableBatchSummary,
+} from "../services/soroban";
 
 interface RecipientDashboardProps {
   /** Connected wallet address (recipient account). When null, user must connect. */
@@ -141,6 +145,7 @@ export function RecipientDashboard({ recipientAddress }: RecipientDashboardProps
   } | null>(null);
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [pendingBatchInputs, setPendingBatchInputs] = useState<BatchClaimInput[]>([]);
+  const [batchSimSummary, setBatchSimSummary] = useState<ClaimableBatchSummary | null>(null);
 
   // Auto-dismiss toast after 5 s
   useEffect(() => {
@@ -239,6 +244,28 @@ export function RecipientDashboard({ recipientAddress }: RecipientDashboardProps
       active = false;
     };
   }, [recipientAddress]);
+
+  // Simulate aggregate on-chain claimable balance for multi-stream recipients (chunked <= 20)
+  useEffect(() => {
+    const activeIds = streams
+      .filter((s) => s.progress.status === "active" || s.progress.status === "scheduled")
+      .map((s) => s.id);
+    if (!recipientAddress || activeIds.length < 2) {
+      setBatchSimSummary(null);
+      return;
+    }
+    let cancelled = false;
+    simulateClaimableBatchSummary(activeIds)
+      .then((summary) => {
+        if (!cancelled) setBatchSimSummary(summary);
+      })
+      .catch(() => {
+        if (!cancelled) setBatchSimSummary(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [recipientAddress, streams]);
 
   // ── Not connected ──────────────────────────────────────────────────────────
   if (!recipientAddress) {
@@ -365,7 +392,14 @@ export function RecipientDashboard({ recipientAddress }: RecipientDashboardProps
           </article>
           <article className="metric-card">
             <span>Claimable</span>
-            <strong>{Number(totalClaimable.toFixed(2))}</strong>
+            <strong>
+              {Number((batchSimSummary ? batchSimSummary.totalClaimable : totalClaimable).toFixed(2))}
+            </strong>
+            {batchSimSummary && (
+              <small className="muted">
+                Simulated across {batchSimSummary.claimableStreamCount}/{batchSimSummary.queriedStreamCount} streams
+              </small>
+            )}
           </article>
           <article className="metric-card">
             <span>Completed streams</span>
