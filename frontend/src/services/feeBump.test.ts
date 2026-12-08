@@ -1,33 +1,48 @@
-import { describe, it, expect } from 'vitest';
-import {
-  simulateFeeBumpEnvelope,
-  PROTOCOL_RELAYER_ADDRESS,
-} from './feeBump';
+import { describe, expect, it, vi } from "vitest";
+import { submitSponsoredFeeBump } from "./feeBump";
 
-describe('CAP-15 Fee-Bump Gas Sponsorship Service', () => {
-  const dummyInnerXdr = 'AAAAAgAAAAB6sF3jB8fNqV6F5nLq1R7m9g2h8s7d8f9a8d7s6f5g4h3j2k1l';
+describe("submitSponsoredFeeBump", () => {
+  const recipient = "GDIMKSYZWZ6KGL5D6EVVDZYLX6EW4TJXMWF6XO3Q4Y7M3JGALJDXCUG7";
 
-  it('generates a sponsored fee-bump transaction envelope', () => {
-    const simulation = simulateFeeBumpEnvelope(dummyInnerXdr);
-    expect(simulation.gaslessStatus).toBe('sponsored');
-    expect(simulation.sponsorAccount).toBe(PROTOCOL_RELAYER_ADDRESS);
-    expect(simulation.maxFeeStroops).toBe(200);
-    expect(simulation.sponsoredFeeXLM).toBe('0.0000200');
-    expect(simulation.feeBumpXdr).toBeDefined();
+  it("posts innerTxXdr to /api/relayer/fee-bump and returns relayer response", async () => {
+    const mockFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          status: "submitted",
+          provider: "openzeppelin-relayer",
+          txHash: "bb".repeat(32),
+          feeBumpXdr: "AAAA_FEE_BUMP",
+          sponsorAccount: recipient,
+          maxFeeStroops: 10000,
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const res = await submitSponsoredFeeBump(
+      { innerTxXdr: "AAAA_INNER_XDR_PAYLOAD", recipientAddress: recipient, maxFeeStroops: 10000 },
+      { apiBase: "https://api.stellarflow.test/api", fetchImpl: mockFetch as unknown as typeof fetch },
+    );
+
+    expect(mockFetch).toHaveBeenCalledWith(
+      "https://api.stellarflow.test/api/relayer/fee-bump",
+      expect.objectContaining({ method: "POST" }),
+    );
+    expect(res.status).toBe("submitted");
+    expect(res.provider).toBe("openzeppelin-relayer");
+    expect(res.txHash).toBe("bb".repeat(32));
   });
 
-  it('allows custom sponsor account override', () => {
-    const customSponsor = 'GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5';
-    const simulation = simulateFeeBumpEnvelope(dummyInnerXdr, customSponsor, 500);
-    expect(simulation.sponsorAccount).toBe(customSponsor);
-    expect(simulation.maxFeeStroops).toBe(500);
-    expect(simulation.sponsoredFeeXLM).toBe('0.0000500');
-  });
+  it("throws a clear error message when relayer endpoint rejects", async () => {
+    const mockFetch = vi.fn(async () =>
+      new Response(JSON.stringify({ error: "Invalid innerTxXdr envelope" }), { status: 400 }),
+    );
 
-  it('generates valid Stellar Laboratory inspection URL for fee-bump envelope', () => {
-    const simulation = simulateFeeBumpEnvelope(dummyInnerXdr);
-    expect(simulation.laboratoryUrl).toContain('https://laboratory.stellar.org/#xdr-viewer?input=');
-    expect(simulation.laboratoryUrl).toContain('&type=TransactionEnvelope');
+    await expect(
+      submitSponsoredFeeBump(
+        { innerTxXdr: "bad", recipientAddress: recipient },
+        { fetchImpl: mockFetch as unknown as typeof fetch },
+      ),
+    ).rejects.toThrow(/Invalid innerTxXdr envelope/);
   });
 });
-

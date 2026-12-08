@@ -118,6 +118,7 @@ import { register } from "./services/metrics";
 import { initCache } from "./services/cache";
 import { getGlobalStats } from "./services/stats";
 import { logger } from "./logger";
+import { sponsorFeeBumpTransaction } from "./services/ozRelayer";
 
 const STREAM_STATUSES: StreamStatus[] = [
   "scheduled",
@@ -2903,3 +2904,16 @@ try {
   logger.error({ err: error }, "invalid ALLOWED_ASSETS configuration");
   throw error;
 }
+
+
+// Sponsored CAP-15 Fee-Bump endpoint via OpenZeppelin Relayer / Stellar Channels (Issue #27)
+app.post("/api/relayer/fee-bump", mutationLimiter, requireJsonContentType, async (req: Request, res: Response) => {
+  try {
+    const result = await sponsorFeeBumpTransaction(req.body);
+    res.status(200).json(result);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Failed to sponsor fee-bump transaction";
+    const status = message.includes("Invalid") || message.includes("must be") ? 400 : 502;
+    sendApiError(req, res, status, message, { code: status === 400 ? "INVALID_FEE_BUMP_REQUEST" : "RELAYER_ERROR" });
+  }
+});
