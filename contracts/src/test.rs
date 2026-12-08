@@ -8685,3 +8685,100 @@ fn test_stream_creation_escrow_events_aligned_with_state() {
     assert_eq!(large_event_data.stream_id, s_large);
     assert_eq!(large_event_data.total_amount, large_amount);
 }
+
+// =============================================================================
+// Proactive TTL extension threshold tests (#22)
+// =============================================================================
+
+#[test]
+fn test_proactive_ttl_extension_on_stream_create_and_claim() {
+    use soroban_sdk::testutils::storage::{Instance as _, Persistent as _};
+
+    let env = Env::default();
+    env.mock_all_auths();
+    env.ledger().with_mut(|li| {
+        li.sequence_number = 100;
+        li.timestamp = 1_000;
+        li.min_persistent_entry_ttl = 100;
+        li.min_temp_entry_ttl = 16;
+        li.max_entry_ttl = 2_000_000;
+    });
+
+    let contract_id = env.register_contract(None, StellarStreamContract);
+    let client = StellarStreamContractClient::new(&env, &contract_id);
+    let admin = Address::generate(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let token = create_token(&env, &admin);
+    token::StellarAssetClient::new(&env, &token).mint(&sender, &10_000);
+
+    let stream_id =
+        client.create_stream(&sender, &recipient, &token, &10_000, &1_000, &2_000, &0, &None);
+
+    let (inst_ttl_initial, pers_ttl_initial, next_id_ttl_initial) =
+        env.as_contract(&contract_id, || {
+            (
+                env.storage().instance().get_ttl(),
+                env.storage()
+                    .persistent()
+                    .get_ttl(&DataKey::Stream(stream_id)),
+                env.storage().persistent().get_ttl(&DataKey::NextStreamId),
+            )
+        });
+    assert!(
+        inst_ttl_initial >= 518_400,
+        "instance TTL after create_stream should be >= 518_400, got {inst_ttl_initial}"
+    );
+    assert!(
+        pers_ttl_initial >= 518_400,
+        "persistent stream TTL after create_stream should be >= 518_400, got {pers_ttl_initial}"
+    );
+    assert!(
+        next_id_ttl_initial >= 518_400,
+        "persistent NextStreamId TTL should be >= 518_400, got {next_id_ttl_initial}"
+    );
+
+    // Keep the mock SAC token alive across the ledger jump so only stream contract TTL is tested.
+    env.as_contract(&token, || {
+        env.storage().instance().extend_ttl(1_000_000, 1_500_000);
+    });
+
+    // Advance ledger sequence so remaining TTL drops below the 17_280 threshold
+    // (518_400 - 505_000 = 13_400 < 17_280) without expiring the entry.
+    env.ledger().with_mut(|li| {
+        li.sequence_number += 505_000;
+        li.timestamp = 1_500;
+    });
+
+    let (inst_ttl_before, pers_ttl_before) = env.as_contract(&contract_id, || {
+        (
+            env.storage().instance().get_ttl(),
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Stream(stream_id)),
+        )
+    });
+    assert!(inst_ttl_before < INSTANCE_LIFETIME_THRESHOLD);
+    assert!(pers_ttl_before < PERSISTENT_LIFETIME_THRESHOLD);
+
+    // Claiming must proactively extend both instance and persistent TTLs back to >= 518_400.
+    let claimed = client.claim(&stream_id, &recipient, &2_500);
+    assert_eq!(claimed, 2_500);
+
+    let (inst_ttl_after, pers_ttl_after) = env.as_contract(&contract_id, || {
+        (
+            env.storage().instance().get_ttl(),
+            env.storage()
+                .persistent()
+                .get_ttl(&DataKey::Stream(stream_id)),
+        )
+    });
+    assert!(
+        inst_ttl_after >= 518_400,
+        "instance TTL after claim should be bumped to >= 518_400, got {inst_ttl_after}"
+    );
+    assert!(
+        pers_ttl_after >= 518_400,
+        "persistent stream TTL after claim should be bumped to >= 518_400, got {pers_ttl_after}"
+    );
+}
