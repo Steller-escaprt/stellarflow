@@ -21,3 +21,9 @@ name = "fuzz_stream_lifecycle"
 path = "fuzz_targets/fuzz_stream_lifecycle.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "fuzz_peg_bridge"
+path = "fuzz_targets/fuzz_peg_bridge.rs"
+test = false
+doc = false
