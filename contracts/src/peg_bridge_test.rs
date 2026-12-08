@@ -148,3 +148,128 @@ fn test_atomic_mint_and_stream_from_bnb() {
         500_0000000
     );
 }
+
+#[test]
+fn test_peg_bridge_exact_env_auths_for_mint_and_burn() {
+    use soroban_sdk::{
+        testutils::{AuthorizedFunction, AuthorizedInvocation},
+        IntoVal, Symbol,
+    };
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let stream_contract = env.register_contract(None, StellarStreamContract);
+    let peg_bridge = env.register_contract(None, PegBridgeContract);
+    let peg_client = PegBridgeContractClient::new(&env, &peg_bridge);
+
+    let classic_issuer = Address::generate(&env);
+    let stx_sac = env
+        .register_stellar_asset_contract_v2(classic_issuer)
+        .address();
+    token::StellarAssetClient::new(&env, &stx_sac).set_admin(&peg_bridge);
+
+    let admin = Address::generate(&env);
+    let relayer = Address::generate(&env);
+    peg_client.initialize_peg_bridge(&admin, &relayer, &stx_sac, &stream_contract);
+    peg_client.confirm_issuer_locked(&admin);
+
+    let recipient = Address::generate(&env);
+    let msg_id = BytesN::from_array(&env, &[11u8; 32]);
+    let bnb_sender = String::from_str(&env, "0x71C7656EC7ab88b098defB751B7401B5f6d8976F");
+    let amount_bnb_18: i128 = 100_0000000 * BNB18_TO_STELLAR7_DIVISOR;
+
+    let minted =
+        peg_client.mint_pegged_from_bnb(&relayer, &msg_id, &bnb_sender, &recipient, &amount_bnb_18);
+    assert_eq!(minted, 100_0000000);
+
+    // Exact env.auths() tree for mint_pegged_from_bnb: only relayer signs the top-level call
+    assert_eq!(
+        env.auths(),
+        std::vec![(
+            relayer.clone(),
+            AuthorizedInvocation {
+                function: AuthorizedFunction::Contract((
+                    peg_bridge.clone(),
+                    Symbol::new(&env, "mint_pegged_from_bnb"),
+                    (
+                        relayer.clone(),
+                        msg_id.clone(),
+                        bnb_sender.clone(),
+                        recipient.clone(),
+                        amount_bnb_18,
+                    )
+                        .into_val(&env),
+                )),
+                sub_invocations: std::vec![],
+            }
+        )]
+    );
+
+    // Exact env.auths() tree for burn_for_bnb_redemption: stellar_sender signs top-level + nested SAC burn
+    let burn_amount_7: i128 = 25_0000000;
+    let burned_18 = peg_client.burn_for_bnb_redemption(&recipient, &bnb_sender, &burn_amount_7);
+    assert_eq!(burned_18, burn_amount_7 * BNB18_TO_STELLAR7_DIVISOR);
+
+    assert_eq!(
+        env.auths(),
+        std::vec![(
+            recipient.clone(),
+            AuthorizedInvocation {
+                function: AuthorizedFunction::Contract((
+                    peg_bridge.clone(),
+                    Symbol::new(&env, "burn_for_bnb_redemption"),
+                    (recipient.clone(), bnb_sender.clone(), burn_amount_7).into_val(&env),
+                )),
+                sub_invocations: std::vec![AuthorizedInvocation {
+                    function: AuthorizedFunction::Contract((
+                        stx_sac.clone(),
+                        Symbol::new(&env, "burn"),
+                        (recipient.clone(), burn_amount_7).into_val(&env),
+                    )),
+                    sub_invocations: std::vec![],
+                }],
+            }
+        )]
+    );
+}
+
+#[test]
+fn test_peg_bridge_unauthorized_relayer_returns_unauthorized_error() {
+    use crate::errors::ContractError;
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let stream_contract = env.register_contract(None, StellarStreamContract);
+    let peg_bridge = env.register_contract(None, PegBridgeContract);
+    let peg_client = PegBridgeContractClient::new(&env, &peg_bridge);
+
+    let classic_issuer = Address::generate(&env);
+    let stx_sac = env
+        .register_stellar_asset_contract_v2(classic_issuer)
+        .address();
+    token::StellarAssetClient::new(&env, &stx_sac).set_admin(&peg_bridge);
+
+    let admin = Address::generate(&env);
+    let relayer = Address::generate(&env);
+    let attacker = Address::generate(&env);
+    peg_client.initialize_peg_bridge(&admin, &relayer, &stx_sac, &stream_contract);
+    peg_client.confirm_issuer_locked(&admin);
+
+    let recipient = Address::generate(&env);
+    let msg_id = BytesN::from_array(&env, &[12u8; 32]);
+    let bnb_sender = String::from_str(&env, "0x71C7656EC7ab88b098defB751B7401B5f6d8976F");
+    let amount_bnb_18: i128 = 50_0000000 * BNB18_TO_STELLAR7_DIVISOR;
+
+    let res = peg_client.try_mint_pegged_from_bnb(
+        &attacker,
+        &msg_id,
+        &bnb_sender,
+        &recipient,
+        &amount_bnb_18,
+    );
+    assert_eq!(res, Err(Ok(ContractError::Unauthorized)));
+    assert!(!peg_client.is_message_processed(&msg_id));
+    assert_eq!(token::Client::new(&env, &stx_sac).balance(&recipient), 0);
+}
