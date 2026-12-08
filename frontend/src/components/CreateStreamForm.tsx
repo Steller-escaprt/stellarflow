@@ -8,6 +8,11 @@ import {
 import { useDraftAutosave } from "../hooks/useDraftAutosave";
 import { CreateStreamPayload, CreateSplitStreamPayload } from "../types/stream";
 import {
+  buildStxTrustlineTxXdr,
+  checkStxTrustline,
+  type StxTrustlineCheckResult,
+} from "../services/stxPegBridge";
+import {
   FieldErrors,
   FormValues,
   isStellarAccount,
@@ -242,6 +247,40 @@ export function CreateStreamForm({
     { address: "", percentage: "50" },
   ]);
   const [splitErrors, setSplitErrors] = useState<string | null>(null);
+  const [stxTrustline, setStxTrustline] = useState<StxTrustlineCheckResult | null>(null);
+  const [stxTrustlineLoading, setStxTrustlineLoading] = useState(false);
+  const [stxTrustlineXdr, setStxTrustlineXdr] = useState<string | null>(null);
+
+  useEffect(() => {
+    const asset = values.assetCode.trim().toUpperCase();
+    const recipient = values.recipient.trim();
+    if (streamMode !== "single" || asset !== "STX" || !isStellarAccount(recipient)) {
+      setStxTrustline(null);
+      setStxTrustlineXdr(null);
+      setStxTrustlineLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    setStxTrustlineLoading(true);
+    checkStxTrustline(recipient)
+      .then((res) => {
+        if (!cancelled) {
+          setStxTrustline(res);
+          setStxTrustlineXdr(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setStxTrustline(null);
+      })
+      .finally(() => {
+        if (!cancelled) setStxTrustlineLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [streamMode, values.assetCode, values.recipient]);
 
   useEffect(() => {
     async function fetchConfig() {
@@ -760,6 +799,44 @@ if (streamMode === "split") {
               {errors.recipient}
             </span>
           )}
+          {values.assetCode.trim().toUpperCase() === "STX" && stxTrustlineLoading && (
+            <span className="field-hint" aria-live="polite">
+              Checking recipient STX trustline…
+            </span>
+          )}
+          {values.assetCode.trim().toUpperCase() === "STX" &&
+            !stxTrustlineLoading &&
+            stxTrustline &&
+            !stxTrustline.hasTrustline && (
+              <div className="api-error-box" role="status" aria-live="polite" style={{ marginTop: "0.5rem" }}>
+                <div className="api-error-box__title">Recipient lacks an STX trustline</div>
+                <div className="api-error-box__hint">
+                  The recipient G… account must establish a classic STX ChangeTrust trustline before receiving 1:1 pegged STX streams.
+                </div>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ marginTop: "0.5rem" }}
+                  onClick={() => {
+                    const xdr =
+                      stxTrustline.trustlineXdr ??
+                      buildStxTrustlineTxXdr(values.recipient.trim());
+                    setStxTrustlineXdr(xdr);
+                  }}
+                >
+                  Prepare STX ChangeTrust TX XDR
+                </button>
+                {stxTrustlineXdr && (
+                  <textarea
+                    readOnly
+                    rows={3}
+                    aria-label="STX ChangeTrust transaction XDR"
+                    value={stxTrustlineXdr}
+                    style={{ width: "100%", marginTop: "0.5rem", fontFamily: "monospace", fontSize: "0.75rem" }}
+                  />
+                )}
+              </div>
+            )}
         </div>
       )}
 
