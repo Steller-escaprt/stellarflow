@@ -69,6 +69,45 @@ export function classifyFrontendCiOutcome({ exitCode, stdout = "", stderr = "" }
   };
 }
 
+
+const REQUIRED_TOML_CURRENCIES = ["USDC", "XLM", "STX"];
+
+export function validateStellarToml(baseDir = root) {
+  const tomlPath = join(baseDir, "frontend/public/.well-known/stellar.toml");
+  const results = [];
+  const check = (name, ok, detail = "") => {
+    results.push({ name, ok, detail: redactSecrets(detail) });
+  };
+
+  if (!existsSync(tomlPath)) {
+    check("SEP-0001 stellar.toml exists", false, "frontend/public/.well-known/stellar.toml missing");
+    return { ok: false, results, failures: results.filter((r) => !r.ok) };
+  }
+  check("SEP-0001 stellar.toml exists", true, "frontend/public/.well-known/stellar.toml");
+
+  const toml = readFileSync(tomlPath, "utf8");
+  const hasContracts = /\[\[CONTRACTS\]\]/.test(toml) && /ID\s*=\s*"C[A-Z0-9]{55}"/.test(toml);
+  check(
+    "stellar.toml declares [[CONTRACTS]] with Soroban contract ID",
+    hasContracts,
+    hasContracts ? "contract block verified" : "missing [[CONTRACTS]] or valid C... ID"
+  );
+
+  const hasCurrenciesBlock = /\[\[CURRENCIES\]\]/.test(toml);
+  const currencyBlocks = toml.split(/\[\[CURRENCIES\]\]/).slice(1);
+  for (const code of REQUIRED_TOML_CURRENCIES) {
+    const found = hasCurrenciesBlock && currencyBlocks.some((blk) => new RegExp(`CODE\\s*=\\s*"${code}"`).test(blk));
+    check(
+      `stellar.toml declares [[CURRENCIES]] entry for ${code}`,
+      found,
+      found ? `${code} present` : `${code} missing from [[CURRENCIES]]`
+    );
+  }
+
+  const failures = results.filter((r) => !r.ok);
+  return { ok: failures.length === 0, results, failures };
+}
+
 export function validateFrontendCiConfig(baseDir = root) {
   const results = [];
   function check(name, ok, detail = "") {
@@ -126,6 +165,10 @@ export function validateFrontendCiConfig(baseDir = root) {
     !hasSecret,
     hasSecret ? "Credential leak found" : "clean"
   );
+
+  // Check 6: SEP-0001 stellar.toml discovery manifest
+  const tomlCheck = validateStellarToml(baseDir);
+  results.push(...tomlCheck.results);
 
   const failures = results.filter((r) => !r.ok);
   return {
