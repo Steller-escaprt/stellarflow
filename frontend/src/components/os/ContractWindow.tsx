@@ -159,9 +159,27 @@ export function ContractWindow() {
               <span className="text-gray-400">1:1 Stellar Credit (7 Dec):</span>
               <span className="text-emerald-400 font-bold">{pegQuote.formattedStellarStx} STX ({pegQuote.amountStellar7Stroops} stroops)</span>
             </div>
-            <div className="flex justify-between">
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-gray-400">SAC Token Precision:</span>
+              <span
+                data-testid="sac-decimals-badge"
+                className="px-1.5 py-0.5 rounded bg-emerald-950 text-emerald-300 border border-emerald-700 font-bold text-[10px]"
+              >
+                STX · 7 decimals (SEP-41 SAC)
+              </span>
+            </div>
+            <div className="flex justify-between items-center gap-2">
+              <span className="text-gray-400">Issuer Invariant:</span>
+              <span
+                data-testid="locked-issuer-badge"
+                className="px-1.5 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700 font-bold text-[10px]"
+              >
+                🔒 Locked Issuer · masterWeight: 0
+              </span>
+            </div>
+            <div className="flex justify-between items-center gap-2">
               <span className="text-gray-400">Derived STX SAC Contract:</span>
-              <span className="text-purple-400 truncate max-w-[260px]">{stxSacAddress}</span>
+              <span data-testid="stx-sac-address" className="text-purple-400 truncate max-w-[260px]">{stxSacAddress}</span>
             </div>
             <div className="flex justify-between">
               <span className="text-gray-400">LayerZero/Axelar 32B Payload:</span>
